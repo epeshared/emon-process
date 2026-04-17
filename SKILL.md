@@ -1,6 +1,6 @@
 ---
 name: emon-analysis
-description: Analyze, compare, and manipulate Intel EMon (Event Monitor) profiling output Excel files. Covers file structure, metric comparison across runs, and common analysis patterns.
+description: Analyze, compare, and manipulate Intel EMon (Event Monitor) profiling output Excel files. Covers file structure, metric comparison across runs, TMA analysis, and common analysis patterns.
 category: data
 ---
 
@@ -10,6 +10,36 @@ category: data
 Intel EMon (Event Monitor) generates profiling Excel files containing performance metrics at various granularity levels. This skill covers parsing, comparing, and analyzing EMon outputs.
 
 A ready-to-use comparison script is available at `scripts/compare_emon_socket0.py`.
+
+## Analysis Principles (CRITICAL -- Read First)
+
+These lessons come from a real case where AMX showed 2.7x higher cache miss rates, 12x higher TLB miss rates, and 1.89x higher CPI than AVX512 -- yet was **1.41x faster** in TPS.
+
+1. **Always start with TPS/latency, never EMON metrics alone**: EMON explains WHY, it doesn't tell you WHICH is faster. Low IPC does NOT mean slow execution. Tile/vector instructions do far more work per instruction.
+
+2. **TMA breakdown > raw metrics**: The TMA (Top-Down Microarchitecture Analysis) category shift is the most important diagnostic signal. If Config A is Core_Bound and Config B is Memory_Bound, the bottleneck has shifted -- this is the key insight, not raw CPI numbers.
+
+3. **Look at miss latency, not just miss rate**: Higher miss rate + lower miss latency = better memory-level parallelism (more outstanding requests in flight). AMX tile loads exploit MLP better than scalar/AVX loads.
+
+4. **Instruction count ≠ work done**: AMX `_tile_dpbf16ps` does a 16×32 matrix multiply in one instruction. Fewer instructions with more work per instruction is the whole point.
+
+5. **Cross-reference EMON with application-level metrics**: Cache miss rate, CPI, bandwidth are meaningless without knowing the actual speedup/latency impact. Always correlate.
+
+## Analysis Workflow
+
+```
+1. Measure actual performance (TPS, latency, p99)
+   ↓
+2. Identify which config wins
+   ↓
+3. Use EMON to explain WHY:
+   a. Check TMA categories (Frontend_Bound, Bad_Spec, Backend_Bound→Memory/Core)
+   b. Check bottleneck shift (Core→Memory means compute improved)
+   c. Check specific metric groups (cache, TLB, SQ, power license)
+   d. Check miss latency vs miss rate (MLP indicator)
+   ↓
+4. Identify optimization opportunities from the bottleneck
+```
 
 ## EMon File Structure
 
@@ -143,7 +173,57 @@ def write_comparison_excel(merged, output_path, label_a, label_b):
     wb.save(output_path)
 ```
 
-### 3. Compare System View
+### 3. TMA (Top-Down Microarchitecture Analysis) Bottleneck Analysis
+
+```python
+def analyze_tma_breakdown(emon_path, label='Config A', sheet='system view'):
+    """Extract and display TMA category breakdown from an EMon file."""
+    df = pd.read_excel(emon_path, sheet_name=sheet)
+    name_col = df.iloc[:, 0]
+    val_col = df.iloc[:, 1]
+
+    tma_metrics = {}
+    patterns = {
+        'Frontend_Bound': r'TMA.*Frontend_Bound',
+        'Bad_Speculation': r'TMA.*Bad_Spec',
+        'Backend_Bound': r'TMA.*Backend_Bound',
+        'Memory_Bound': r'TMA.*Memory_Bound',
+        'Core_Bound': r'TMA.*Core_Bound',
+        'Retiring': r'TMA.*Retiring',
+        # Sub-categories
+        'FB_Full': r'TMA.*FB_Full',
+        'Split_Loads': r'TMA.*Split_Loads',
+        'DTLB_Load': r'TMA.*DTLB_Load',
+        'SQ_Full': r'TMA.*SQ_Full',
+        'Store_Bound': r'TMA.*Store_Bound',
+        'MS_Switches': r'TMA.*MS_Switches',
+    }
+    for name, pattern in patterns.items():
+        mask = name_col.str.contains(pattern, case=False, na=False)
+        if mask.any():
+            tma_metrics[name] = val_col[mask].iloc[0]
+
+    print(f"\nTMA Breakdown -- {label}")
+    for k, v in tma_metrics.items():
+        print(f"  {k:25s} {v:>10.2f}%")
+    return tma_metrics
+
+def compare_tma(path_a, path_b, label_a='A', label_b='B'):
+    """Compare TMA breakdown between two configurations."""
+    tma_a = analyze_tma_breakdown(path_a, label_a)
+    tma_b = analyze_tma_breakdown(path_b, label_b)
+
+    print(f"\n{'TMA Category':<25s} {'A':>10s} {'B':>10s} {'Ratio':>8s}")
+    print("-" * 55)
+    all_keys = sorted(set(tma_a.keys()) | set(tma_b.keys()))
+    for k in all_keys:
+        va = tma_a.get(k, 0)
+        vb = tma_b.get(k, 0)
+        ratio = va / vb if vb else float('inf')
+        print(f"  {k:<23s} {va:>10.2f} {vb:>10.2f} {ratio:>8.2f}x")
+```
+
+### 4. Compare System View
 
 ```python
 def compare_emon_system(path_a, path_b, label_a, label_b, output_path):
@@ -171,7 +251,7 @@ def compare_emon_system(path_a, path_b, label_a, label_b, output_path):
     return merged
 ```
 
-### 4. Compare Core View (specific core)
+### 5. Compare Core View (specific core)
 
 ```python
 def compare_emon_core(path_a, path_b, label_a, label_b, output_path, core_index=0):
@@ -185,7 +265,7 @@ def compare_emon_core(path_a, path_b, label_a, label_b, output_path, core_index=
     # Same merge pattern as above
 ```
 
-### 5. Extract Specific Metrics
+### 6. Extract Specific Metrics
 
 ```python
 def extract_metrics(emon_path, metric_patterns, sheet='socket view'):
@@ -200,7 +280,7 @@ def extract_metrics(emon_path, metric_patterns, sheet='socket view'):
 result = extract_metrics('file.xlsx', ['CPI', 'frequency'], sheet='system view')
 ```
 
-### 6. Batch Compare Multiple Runs
+### 7. Batch Compare Multiple Runs
 
 ```python
 import glob
@@ -216,7 +296,7 @@ def batch_compare(base_path, pattern='**/summary_*.xlsx', sheet='socket view'):
     return results
 ```
 
-### 7. Top-K Metrics by Difference
+### 8. Top-K Metrics by Difference
 
 ```python
 def top_diff(merged_df, diff_col, k=20):
@@ -228,20 +308,22 @@ def top_diff(merged_df, diff_col, k=20):
 
 ## Key Metric Categories
 
-Common EMon metrics to watch:
-
-| Category | Key Metrics |
-|---|---|
-| Frequency | `CPU operating frequency`, `uncore frequency` |
-| IPC/CPI | `CPI`, `core IPC`, `kernel_CPI` |
-| Cache | `L1D MPI`, `L2 MPI`, `LLC MPI`, `L2 demand data read hits` |
-| Memory | `memory bandwidth read/write/total`, `NUMA %_Reads to remote DRAM` |
-| Branch | `branch mispredict ratio` |
-| Power | `package power (watts)` |
-| Utilization | `CPU utilization %`, `core c6 residency %` |
-| TLB | `DTLB load/store MPI`, `ITLB MPI` |
-| UPI/Interconnect | `UPI Data transmit BW`, `UPI Transmit utilization` |
-| IO | `IO_bandwidth disk or network reads/writes` |
+| Category | Key Metrics | What to Look For |
+|---|---|---|
+| Performance | `TPS`, `latency`, `p99` | **Always check first** -- the ground truth |
+| IPC/CPI | `CPI`, `core IPC`, `kernel_CPI` | Low IPC ≠ slow; check instruction type |
+| TMA Top-Level | `Frontend_Bound`, `Bad_Spec`, `Backend_Bound`, `Retiring` | Bottleneck category shift is the key signal |
+| TMA Memory | `Memory_Bound`, `FB_Full`, `Split_Loads`, `DTLB_Load`, `SQ_Full` | Identify memory sub-bottleneck |
+| TMA Core | `Core_Bound`, `FP_Div`, `ALU_Op` | Compute limitation |
+| Cache | `L1D MPI`, `L2 MPI`, `LLC MPI` | Miss rate per instruction |
+| Cache Latency | `L2 data read miss latency`, `CHA IRQ latency` | Miss latency → MLP indicator |
+| Memory BW | `memory bandwidth read/write/total` | Bandwidth pressure |
+| TLB | `DTLB load/store MPI`, `ITLB MPI`, `STLB hits` | Huge pages may help if DTLB MPI is high |
+| Store Queue | `SQ_Full` (TMA), `Store_Bound` (TMA) | Tile store patterns can clog SQ |
+| Branch | `branch mispredict ratio`, `BR_MISP_RETIRED` | Speculation quality |
+| Power | `package power`, `DRAM power`, `CORE_POWER.LICENSE_*` | Power license → frequency cap |
+| UPI/Interconnect | `UPI Data transmit BW`, `UPI Transmit utilization` | Cross-socket traffic |
+| Microcode | `MS_Switches` (TMA) | Tile/vector instructions trigger switches |
 
 ## Pitfalls
 
@@ -253,13 +335,7 @@ Common EMon metrics to watch:
 6. **Empty chart sheets**: `chart *` sheets are typically empty. Skip them.
 7. **NaN values**: Some metrics may be NaN for certain runs (e.g., when event mux overflow occurs).
 8. **Both files must have matching metrics**: If using `how='left'`, metrics only in file B will be dropped. Check `Source` column to verify.
-
-## Quick Workflow Checklist
-
-1. Identify which view to compare (system / socket / core / thread)
-2. Read both files with `pd.read_excel(..., sheet_name='<view> view')`
-3. Extract columns by position: `df.iloc[:, [0, <value_col>]]`
-4. Merge with `how='left'` on Metric Name (preserves file A order)
-5. Compute Diff and Ratio
-6. Write formatted output Excel with conditional formatting
-7. Review top differences
+9. **Low IPC ≠ slow performance**: Tile/vector instructions (AMX, AVX-512) do much more work per instruction. Always correlate with actual throughput/latency.
+10. **TMA category shift is more important than raw values**: If Config A shifts from Core_Bound to Memory_Bound compared to Config B, it means compute improved -- don't conclude "memory is worse" without the context.
+11. **SQ_Full is architecture-specific**: AMX `_tile_stored` with small strides can fill the store queue. This doesn't appear as a bottleneck for AVX/SSE code.
+12. **CORE_POWER.LICENSE indicates AVX throttling level**: License 0 = no AVX, License 2-3 = AVX2, License 4-5 = AVX-512, License 6 = AMX. Higher license = lower max frequency.
